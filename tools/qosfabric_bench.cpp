@@ -10,14 +10,16 @@
 // of finished, authoritative operations per second on this host, including the
 // durability barrier for every durable mutation.
 
+#include <array>
 #include <chrono>
 #include <cstdio>
-#include <cstdlib>
 #include <string>
 #include <thread>
 #include <vector>
 
 #include "qosfabric/qosfabric.hpp"
+
+#include "arguments.hpp"
 
 using namespace qosfabric;
 
@@ -123,21 +125,28 @@ void report(const char* label, std::uint64_t completed, double seconds) {
 
 int main(int argc, char** argv) {
   std::string store_directory;
-  std::uint64_t iterations = 20'000;
-  for (int i = 1; i < argc; ++i) {
-    const std::string flag = argv[i];
-    if (flag == "--store" && i + 1 < argc) {
-      store_directory = argv[++i];
-    } else if (flag == "--iterations" && i + 1 < argc) {
-      iterations = std::strtoull(argv[++i], nullptr, 10);
+  std::uint64_t iterations = 0;
+  const auto arguments = qosfabric_tools::utf8_arguments(argc, argv);
+  bool understood = arguments.has_value() && arguments->size() % 2 == 0;
+  for (std::size_t i = 0; understood && i < arguments->size(); i += 2) {
+    const std::string& flag = (*arguments)[i];
+    const std::string& value = (*arguments)[i + 1];
+    if (flag == "--store" && store_directory.empty()) {
+      store_directory = value;
+    } else if (flag == "--iterations" && iterations == 0) {
+      // Bounded so that every thread's count and their sum stay exact.
+      iterations = qosfabric_tools::parse_number(value, 1'000'000'000'000ull).value_or(0);
+      understood = iterations > 0;
     } else {
-      std::fprintf(stderr, "usage: qosfabric_bench --store DIR [--iterations N]\n");
-      return 1;
+      understood = false;
     }
   }
-  if (store_directory.empty()) {
+  if (!understood || store_directory.empty()) {
     std::fprintf(stderr, "usage: qosfabric_bench --store DIR [--iterations N]\n");
     return 1;
+  }
+  if (iterations == 0) {
+    iterations = 20'000;
   }
   std::printf("qosfabric %s (%s) benchmark\n", version_string().data(),
               build_configuration().data());
@@ -193,6 +202,10 @@ int main(int argc, char** argv) {
     char label[96];
     std::snprintf(label, sizeof(label), "evaluate:4-components:%u-threads", threads);
     report(label, completed, seconds_since(start));
+    if (completed != iterations * threads) {
+      std::fprintf(stderr, "benchmark evaluation did not produce a positive verdict\n");
+      return 1;
+    }
   }
 
   // --- Durable publication: every completion crosses an fsync barrier ---
@@ -213,11 +226,18 @@ int main(int argc, char** argv) {
     // durable growth bounded, which a stream of fresh identifiers never would.
     constexpr std::uint64_t kIdentifiers = 16;
     const std::uint64_t publications = iterations < 2'000 ? iterations : 2'000;
+    // A repeated run on the same store continues the generations of the last.
+    std::array<std::uint64_t, kIdentifiers> held{};
+    for (std::uint64_t slot = 0; slot < kIdentifiers; ++slot) {
+      const auto latest =
+          (*registry)->LatestClass(QoSClassId{"bench.durable." + std::to_string(slot)});
+      held[slot] = latest ? latest->generation.value() : 0;
+    }
     const auto start = std::chrono::steady_clock::now();
     std::uint64_t completed = 0;
     for (std::uint64_t index = 0; index < publications; ++index) {
       const std::uint64_t slot = index % kIdentifiers;
-      const std::uint64_t generation = (index / kIdentifiers) + 1;
+      const std::uint64_t generation = held[slot] + (index / kIdentifiers) + 1;
       QoSClass value = make_class("bench.durable." + std::to_string(slot), generation);
       value.max_latency_us = 1'000 + generation;
       const auto published = (*registry)->PublishClass(value, "bench");
@@ -266,5 +286,5 @@ int main(int argc, char** argv) {
   }
 
   std::printf("\nbenchmark complete\n");
-  return 0;
+  return qosfabric_tools::finish_output(0);
 }

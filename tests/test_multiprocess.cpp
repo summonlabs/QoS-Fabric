@@ -187,6 +187,8 @@ class Child {
   bool valid_{false};
 #ifdef _WIN32
   HANDLE process_{nullptr};
+#else
+  void* process_ = nullptr;
 #endif
 };
 

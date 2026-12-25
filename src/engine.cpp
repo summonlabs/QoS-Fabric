@@ -4,6 +4,7 @@
 #include "qosfabric/engine.hpp"
 
 #include <algorithm>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -130,9 +131,13 @@ class ObligationPlan {
                            return a.kind == b.kind && a.id == b.id;
                          }),
              plan.end());
-  if (plan.size() > limits::kMaxObligations) {
-    plan.resize(limits::kMaxObligations);
-  }
+  // Never cut: an obligation that falls out of the set is a requirement that
+  // was silently dropped. The budget covers one obligation per kind plus every
+  // predicate a class and a policy may demand.
+  static_assert(static_cast<std::size_t>(ObligationKind::Count) +
+                        2 * limits::kMaxRequiredPredicates <=
+                    limits::kMaxObligations,
+                "the obligation budget must hold the largest valid obligation set");
   return plan;
 }
 
@@ -159,13 +164,25 @@ class Resolution {
 class RawValue {
  public:
   bool present{false};
+  // The evidence exists but is superseded or expired. Never set together with
+  // present: stale evidence asserts nothing.
+  bool stale{false};
   std::uint64_t value{0};
   std::string detail{};
 };
 
-[[nodiscard]] bool reservation_matches_class(const Reservation& reservation,
-                                             const QoSClass& klass) noexcept {
-  return reservation.class_id == klass.id && reservation.class_generation == klass.generation;
+// An assertion holds while the epoch it was made in is at most `window` epochs
+// behind the fabric epoch. An epoch the fabric has not reached yet is not one an
+// assertion can have been made in.
+[[nodiscard]] bool epoch_is_current(FabricEpoch asserted, std::uint32_t window,
+                                    FabricEpoch current) noexcept {
+  return asserted <= current && current.value() - asserted.value() <= window;
+}
+
+// Evidence ends at its expiry instant, exactly like a publisher lease. Zero
+// means that no expiry was declared.
+[[nodiscard]] bool has_expired(std::uint64_t expires_at_ms, std::uint64_t now_ms) noexcept {
+  return expires_at_ms != 0 && now_ms >= expires_at_ms;
 }
 
 // Reads one component's declared value for one obligation. A missing
@@ -260,16 +277,23 @@ class RawValue {
         return out;
       }
       const Reservation& reservation = *resolution.reservation;
-      if (!reservation_matches_class(reservation, klass)) {
-        out.detail = "reservation names a different class or class generation";
+      if (reservation.class_id != klass.id) {
+        out.detail = "reservation names a different class";
         return out;
       }
-      if (reservation.expires_at_ms != 0 && now_ms > reservation.expires_at_ms) {
+      if (reservation.class_generation != klass.generation) {
+        out.stale = true;
+        out.detail = "reservation names a different generation of the class";
+        return out;
+      }
+      if (has_expired(reservation.expires_at_ms, now_ms)) {
+        out.stale = true;
         out.detail = "reservation expired";
         return out;
       }
-      if (reservation.epoch.value() + policy.max_stale_epochs < current_epoch.value()) {
-        out.detail = "reservation epoch behind the fabric epoch";
+      if (!epoch_is_current(reservation.epoch, policy.max_stale_epochs, current_epoch)) {
+        out.stale = true;
+        out.detail = "reservation epoch does not match the fabric epoch";
         return out;
       }
       out.present = true;
@@ -378,7 +402,11 @@ class Composition {
       // Independent loss composition, in parts per million:
       //   delivery = product over components of (1 - loss_i)
       //   composed loss = 1 - delivery
-      std::uint64_t delivery = kPpm;
+      // The product is carried a million times finer than the result, so that
+      // the roundings of a whole path stay far below one part per million; the
+      // result itself is rounded up once.
+      constexpr std::uint64_t kDeliveryScale = kPpm * kPpm;
+      std::uint64_t delivery = kDeliveryScale;
       std::size_t worst_index = 0;
       std::uint64_t worst = 0;
       for (std::size_t i = 0; i < values.size(); ++i) {
@@ -395,7 +423,7 @@ class Composition {
           worst_index = i;
         }
       }
-      out.value = kPpm - delivery;
+      out.value = (kDeliveryScale - delivery + kPpm - 1) / kPpm;
       out.binding_index = worst_index;
       out.weakest_index = worst_index;
       return out;
@@ -409,7 +437,7 @@ class Composition {
 
 [[nodiscard]] std::uint32_t compute_headroom(CompareDirection direction, std::uint64_t required,
                                              std::uint64_t composed) {
-  if (required == 0) {
+  if (required == 0 && direction == CompareDirection::AtLeast) {
     return 1000000u;
   }
   std::uint64_t numerator = 0;
@@ -430,6 +458,30 @@ class Composition {
   }
   const std::uint64_t ppm = scaled / required;
   return static_cast<std::uint32_t>(ppm > kPpm ? kPpm : ppm);
+}
+
+// How one value stands against one requirement, the permitted relaxation
+// included. A window of zero means that no relaxation is permitted.
+[[nodiscard]] ObligationStatus judge(const ObligationPlan& item, std::uint64_t value,
+                                     std::uint32_t window_ppm, bool report_only) {
+  const bool at_least = obligation_direction(item.kind) == CompareDirection::AtLeast;
+  if (at_least ? (value >= item.required) : (value <= item.required)) {
+    return ObligationStatus::Satisfied;
+  }
+  if (!obligation_relaxable(item.kind) || window_ppm == 0) {
+    return ObligationStatus::Violated;
+  }
+  if (report_only || item.kind == ObligationKind::ResourceState) {
+    return ObligationStatus::Degraded;
+  }
+  std::uint64_t delta = 0;
+  if (!checked_mul<std::uint64_t>(item.required, window_ppm, delta)) {
+    return ObligationStatus::Violated;
+  }
+  delta /= kPpm;
+  const bool within = at_least ? (value >= item.required - std::min(delta, item.required))
+                               : (value <= item.required + delta);
+  return within ? ObligationStatus::Degraded : ObligationStatus::Violated;
 }
 
 [[nodiscard]] std::string short_text(std::string_view text) {
@@ -559,15 +611,18 @@ Result<ContractDecision> evaluate(const EvaluationInputs& inputs) {
     note("resolved path does not match the requested path identifier");
     merge(outcome, Outcome::Rejected);
   }
-  if (request.class_generation.value() != 0 && request.class_generation != klass.generation) {
+  // A pin on a generation nobody published names a definition that does not
+  // exist. A pin on a generation older than the resolved one names a superseded
+  // definition, which is STALE and is reported with the currency findings.
+  if (request.class_generation > klass.generation) {
     note("resolved class generation does not match the requested generation");
     merge(outcome, Outcome::Rejected);
   }
-  if (request.policy_generation.value() != 0 && request.policy_generation != policy.generation) {
+  if (request.policy_generation > policy.generation) {
     note("resolved policy generation does not match the requested generation");
     merge(outcome, Outcome::Rejected);
   }
-  if (request.path_generation.value() != 0 && request.path_generation != path.generation) {
+  if (request.path_generation > path.generation) {
     note("resolved path generation does not match the requested generation");
     merge(outcome, Outcome::Rejected);
   }
@@ -580,24 +635,32 @@ Result<ContractDecision> evaluate(const EvaluationInputs& inputs) {
     merge(outcome, Outcome::Rejected);
   }
 
+  // One entry per authority dimension the request references. Emitted for a
+  // rejected request as well, so that an operator can see which definitions it
+  // referenced.
+  decision.authority.push_back(AuthorityEntry{AuthorityEntry::Dimension::Class, klass.id.str(),
+                                              klass.generation, klass.digest.hex(),
+                                              klass.published_epoch, klass.provenance.origin()});
+  decision.authority.push_back(AuthorityEntry{AuthorityEntry::Dimension::Subject, request.subject.str(),
+                                              request.subject_generation, std::string{},
+                                              inputs.current_epoch, request.provenance.origin()});
+  decision.authority.push_back(AuthorityEntry{AuthorityEntry::Dimension::Path, path.id.str(),
+                                              path.generation, path.digest.hex(), path.epoch,
+                                              path.provenance.origin()});
+  decision.authority.push_back(AuthorityEntry{AuthorityEntry::Dimension::Policy, policy.id.str(),
+                                              policy.generation, policy.digest.hex(),
+                                              policy.published_epoch, policy.provenance.origin()});
+  decision.authority.push_back(AuthorityEntry{AuthorityEntry::Dimension::Priority,
+                                              request.priority.str(), request.priority_generation,
+                                              std::string{}, inputs.current_epoch, std::string{}});
+  decision.authority.push_back(AuthorityEntry{AuthorityEntry::Dimension::FabricEpoch, "fabric",
+                                              Generation{inputs.current_epoch.value()},
+                                              std::string{}, inputs.current_epoch,
+                                              std::string("registry")});
+
   if (outcome == Outcome::Rejected) {
     decision.outcome = Outcome::Rejected;
     decision.primary_reason = reason.empty() ? std::string("rejected at intake") : reason;
-    // The authority vector is still emitted so that an operator can see which
-    // definitions the rejected request referenced.
-    decision.authority.push_back(AuthorityEntry{AuthorityEntry::Dimension::Class, klass.id.str(),
-                                                klass.generation, klass.digest.hex(),
-                                                klass.published_epoch, klass.provenance.origin()});
-    decision.authority.push_back(AuthorityEntry{AuthorityEntry::Dimension::Policy, policy.id.str(),
-                                                policy.generation, policy.digest.hex(),
-                                                policy.published_epoch, policy.provenance.origin()});
-    decision.authority.push_back(AuthorityEntry{AuthorityEntry::Dimension::Path, path.id.str(),
-                                                path.generation, path.digest.hex(), path.epoch,
-                                                path.provenance.origin()});
-    decision.authority.push_back(AuthorityEntry{AuthorityEntry::Dimension::FabricEpoch, "fabric",
-                                                Generation{inputs.current_epoch.value()},
-                                                std::string{}, inputs.current_epoch,
-                                                std::string("registry")});
     decision.decision_digest = compute_decision_digest(decision);
     return decision;
   }
@@ -607,6 +670,9 @@ Result<ContractDecision> evaluate(const EvaluationInputs& inputs) {
   //    malformed request, because no per-resource evidence can resolve a
   //    definition that disagrees with itself.
   // -------------------------------------------------------------------------
+  // The obligation and the resource a contradiction binds to, where it has one.
+  std::optional<ObligationKind> conflict_obligation;
+  std::optional<ResourceId> conflict_resource;
   for (const std::string& denied : denied_class_text(policy)) {
     if (denied == klass.id.view()) {
       note("policy denies the referenced service class");
@@ -615,25 +681,42 @@ Result<ContractDecision> evaluate(const EvaluationInputs& inputs) {
     }
   }
 
+  // A marker speaks about one generation of one definition: it reaches every
+  // contract that depends on exactly that generation and ends when the
+  // definition is superseded.
   for (const ConflictMarker& marker : inputs.conflicts) {
     bool applies = false;
     switch (marker.scope) {
       case ConflictMarker::Scope::Class:
-        applies = (marker.id == klass.id.view());
+        applies = marker.id == klass.id.view() && marker.generation == klass.generation;
         break;
       case ConflictMarker::Scope::Policy:
-        applies = (marker.id == policy.id.view());
+        applies = marker.id == policy.id.view() && marker.generation == policy.generation;
         break;
       case ConflictMarker::Scope::Path:
-        applies = (marker.id == path.id.view());
+        applies = marker.id == path.id.view() && marker.generation == path.generation;
         break;
       case ConflictMarker::Scope::Capability:
       case ConflictMarker::Scope::Reservation:
-        for (const PathComponent& component : path.components) {
-          if (marker.id == component.resource.view()) {
-            applies = true;
-            break;
+        for (std::size_t i = 0; i < path.components.size(); ++i) {
+          const PathComponent& component = path.components[i];
+          if (marker.id != component.resource.view()) {
+            continue;
           }
+          if (marker.scope == ConflictMarker::Scope::Capability) {
+            applies = marker.generation == component.capability_generation;
+          } else {
+            applies = klass.requires_reservation && !inputs.reservations.empty() &&
+                      inputs.reservations[i].has_value() &&
+                      marker.generation == inputs.reservations[i]->generation;
+          }
+          if (applies && outcome != Outcome::Conflict) {
+            conflict_obligation = marker.scope == ConflictMarker::Scope::Capability
+                                      ? ObligationKind::ResourceState
+                                      : ObligationKind::Reservation;
+            conflict_resource = component.resource;
+          }
+          break;
         }
         break;
       case ConflictMarker::Scope::Count:
@@ -665,7 +748,11 @@ Result<ContractDecision> evaluate(const EvaluationInputs& inputs) {
     resolution.declared_domain = component.diversity_domain;
     resolution.role = component.role;
     resolution.bound_generation = component.capability_generation;
-    if (!inputs.reservations.empty() && inputs.reservations[i].has_value()) {
+    // Consulted only when the class demands a reservation, and only when the
+    // record speaks about this resource.
+    if (klass.requires_reservation && !inputs.reservations.empty() &&
+        inputs.reservations[i].has_value() &&
+        inputs.reservations[i]->resource == component.resource) {
       resolution.reservation = &(*inputs.reservations[i]);
     }
 
@@ -677,29 +764,31 @@ Result<ContractDecision> evaluate(const EvaluationInputs& inputs) {
       continue;
     }
     const ResourceCapability& capability = *slot;
-    resolution.capability = &capability;
-    resolution.observed_generation = capability.generation;
-    resolution.observed_incarnation = capability.incarnation;
-
     if (capability.resource != component.resource) {
       resolution.status = ComponentStatus::Unknown;
       resolution.reason = "capability record names a different resource";
       resolutions.push_back(std::move(resolution));
       continue;
     }
+    resolution.capability = &capability;
+    resolution.observed_generation = capability.generation;
+    resolution.observed_incarnation = capability.incarnation;
+
     if (capability.generation != component.capability_generation) {
       resolution.status = ComponentStatus::Stale;
       resolution.reason = "capability generation differs from the generation the path bound";
       resolutions.push_back(std::move(resolution));
       continue;
     }
-    if (capability.epoch.value() + policy.max_stale_epochs < inputs.current_epoch.value()) {
+    if (!epoch_is_current(capability.epoch, policy.max_stale_epochs, inputs.current_epoch)) {
       resolution.status = ComponentStatus::Stale;
-      resolution.reason = "capability epoch is behind the fabric epoch";
+      resolution.reason = capability.epoch > inputs.current_epoch
+                              ? "capability epoch is ahead of the fabric epoch"
+                              : "capability epoch is behind the fabric epoch";
       resolutions.push_back(std::move(resolution));
       continue;
     }
-    if (capability.expires_at_ms != 0 && inputs.now_ms > capability.expires_at_ms) {
+    if (has_expired(capability.expires_at_ms, inputs.now_ms)) {
       resolution.status = ComponentStatus::Stale;
       resolution.reason = "capability declaration has expired";
       resolutions.push_back(std::move(resolution));
@@ -714,6 +803,16 @@ Result<ContractDecision> evaluate(const EvaluationInputs& inputs) {
     if (inputs.now_ms - capability.published_at_ms > policy.capability_max_age_ms) {
       resolution.status = ComponentStatus::Stale;
       resolution.reason = "capability declaration is older than the policy freshness window";
+      resolutions.push_back(std::move(resolution));
+      continue;
+    }
+    // The contradiction is examined before the declared state: a resource that is
+    // current but unavailable still disagrees with the path.
+    if (!capability.diversity_domain.empty() &&
+        capability.diversity_domain != component.diversity_domain) {
+      resolution.domain_contradiction = true;
+      resolution.status = ComponentStatus::Violated;
+      resolution.reason = "path and resource disagree about the failure domain";
       resolutions.push_back(std::move(resolution));
       continue;
     }
@@ -732,14 +831,6 @@ Result<ContractDecision> evaluate(const EvaluationInputs& inputs) {
     if (capability.state == CapabilityState::Degraded) {
       resolution.self_declared_degraded = true;
     }
-    if (!capability.diversity_domain.empty() &&
-        capability.diversity_domain != component.diversity_domain) {
-      resolution.domain_contradiction = true;
-      resolution.status = ComponentStatus::Violated;
-      resolution.reason = "path and resource disagree about the failure domain";
-      resolutions.push_back(std::move(resolution));
-      continue;
-    }
     resolution.status = resolution.self_declared_degraded ? ComponentStatus::Degraded
                                                           : ComponentStatus::Satisfied;
     resolutions.push_back(std::move(resolution));
@@ -749,6 +840,10 @@ Result<ContractDecision> evaluate(const EvaluationInputs& inputs) {
     if (resolution.domain_contradiction) {
       note(std::string("failure-domain contradiction for resource ") +
            resolution.resource.str());
+      if (outcome != Outcome::Conflict) {
+        conflict_obligation = ObligationKind::DisjointPaths;
+        conflict_resource = resolution.resource;
+      }
       merge(outcome, Outcome::Conflict);
     }
   }
@@ -756,23 +851,29 @@ Result<ContractDecision> evaluate(const EvaluationInputs& inputs) {
   // -------------------------------------------------------------------------
   // 4. Currency. Superseded authority invalidates applicability.
   // -------------------------------------------------------------------------
-  if (inputs.currency.latest_class_generation.has_value() &&
-      *inputs.currency.latest_class_generation != klass.generation) {
+  const auto pins_older = [](Generation pinned, Generation resolved) {
+    return !pinned.is_zero() && pinned < resolved;
+  };
+  if (pins_older(request.class_generation, klass.generation) ||
+      (inputs.currency.latest_class_generation.has_value() &&
+       *inputs.currency.latest_class_generation != klass.generation)) {
     note("class generation has been superseded");
     merge(outcome, Outcome::Stale);
   }
-  if (inputs.currency.latest_policy_generation.has_value() &&
-      *inputs.currency.latest_policy_generation != policy.generation) {
+  if (pins_older(request.policy_generation, policy.generation) ||
+      (inputs.currency.latest_policy_generation.has_value() &&
+       *inputs.currency.latest_policy_generation != policy.generation)) {
     note("policy generation has been superseded");
     merge(outcome, Outcome::Stale);
   }
-  if (inputs.currency.latest_path_generation.has_value() &&
-      *inputs.currency.latest_path_generation != path.generation) {
+  if (pins_older(request.path_generation, path.generation) ||
+      (inputs.currency.latest_path_generation.has_value() &&
+       *inputs.currency.latest_path_generation != path.generation)) {
     note("path generation has been superseded");
     merge(outcome, Outcome::Stale);
   }
-  if (request.observed_epoch.value() != 0 &&
-      request.observed_epoch.value() + policy.max_stale_epochs < inputs.current_epoch.value()) {
+  if (!request.observed_epoch.is_zero() && request.observed_epoch < inputs.current_epoch &&
+      !epoch_is_current(request.observed_epoch, policy.max_stale_epochs, inputs.current_epoch)) {
     note("request observed an epoch that is behind the current fabric epoch");
     merge(outcome, Outcome::Stale);
   }
@@ -781,14 +882,17 @@ Result<ContractDecision> evaluate(const EvaluationInputs& inputs) {
   // 5. Obligation composition.
   // -------------------------------------------------------------------------
   const std::vector<ObligationPlan> plan = build_plan(klass, policy);
-  const bool degradation_permitted = klass.allow_degrade && policy.degrade_permitted &&
-                                     klass.violation_policy != ViolationPolicy::Reject;
+  // Class and policy must both permit degradation, and both with a non-zero
+  // window. Without that no relaxation of any kind is applied: not a measured
+  // one, not a declared degraded state, not a report-only finding.
   std::uint32_t relaxation_window_ppm = 0;
-  if (degradation_permitted) {
+  if (klass.allow_degrade && policy.degrade_permitted &&
+      klass.violation_policy != ViolationPolicy::Reject) {
     relaxation_window_ppm = std::min(klass.degrade_max_relaxation_ppm, policy.max_relaxation_ppm);
   }
-  const bool report_only = klass.violation_policy == ViolationPolicy::ReportOnly &&
-                           klass.allow_degrade && policy.degrade_permitted;
+  const bool degradation_permitted = relaxation_window_ppm != 0;
+  const bool report_only =
+      klass.violation_policy == ViolationPolicy::ReportOnly && degradation_permitted;
 
   std::vector<RawValue> scratch;
   scratch.reserve(resolutions.size());
@@ -810,19 +914,37 @@ Result<ContractDecision> evaluate(const EvaluationInputs& inputs) {
 
     if (item.kind == ObligationKind::DisjointPaths) {
       std::vector<std::string_view> domains;
-      bool any_unknown = false;
+      // Domains that could still be added once missing evidence arrives.
+      std::vector<std::string_view> open_domains;
+      // The first component of each kind that adds no domain of its own.
+      std::optional<std::size_t> stale_component;
+      std::optional<std::size_t> unknown_component;
+      std::optional<std::size_t> failed_component;
+      std::optional<std::size_t> repeated_component;
+      const auto keep_first = [](std::optional<std::size_t>& slot, std::size_t index) {
+        if (!slot.has_value()) {
+          slot = index;
+        }
+      };
       for (std::size_t i = 0; i < resolutions.size(); ++i) {
         const Resolution& resolution = resolutions[i];
         if (resolution.status == ComponentStatus::Unknown) {
-          any_unknown = true;
+          keep_first(unknown_component, i);
+          open_domains.push_back(resolution.declared_domain.view());
+          continue;
+        }
+        if (resolution.status == ComponentStatus::Stale) {
+          keep_first(stale_component, i);
           continue;
         }
         if (resolution.status != ComponentStatus::Satisfied &&
             resolution.status != ComponentStatus::Degraded) {
+          keep_first(failed_component, i);
           continue;
         }
         bool ok = true;
         bool missing_evidence = false;
+        bool stale_evidence = false;
         for (const ObligationPlan& other : plan) {
           if (other.kind == ObligationKind::DisjointPaths) {
             continue;
@@ -833,38 +955,17 @@ Result<ContractDecision> evaluate(const EvaluationInputs& inputs) {
             // The component might qualify perfectly well once the evidence
             // exists. Redundancy therefore cannot be reported as definitively
             // lost while a required declaration is simply absent.
+            // A later requirement can still disqualify it for certain.
             ok = false;
-            missing_evidence = true;
-            break;
-          }
-          if (other.kind == ObligationKind::ResourceState) {
+            missing_evidence = missing_evidence || !value.stale;
+            stale_evidence = stale_evidence || value.stale;
             continue;
           }
-          const CompareDirection direction = obligation_direction(other.kind);
-          const bool compliant = (direction == CompareDirection::AtLeast)
-                                     ? (value.value >= other.required)
-                                     : (value.value <= other.required);
-          if (compliant) {
-            continue;
-          }
-          if (!obligation_relaxable(other.kind) || !degradation_permitted) {
+          if (judge(other, value.value, relaxation_window_ppm, report_only) ==
+              ObligationStatus::Violated) {
             ok = false;
-            break;
-          }
-          std::uint64_t delta = 0;
-          if (!checked_mul<std::uint64_t>(other.required, relaxation_window_ppm, delta)) {
-            ok = false;
-            break;
-          }
-          delta /= kPpm;
-          const std::uint64_t effective =
-              (direction == CompareDirection::AtLeast)
-                  ? (other.required - std::min(delta, other.required))
-                  : (other.required + delta);
-          const bool within = (direction == CompareDirection::AtLeast) ? (value.value >= effective)
-                                                                      : (value.value <= effective);
-          if (!within && !report_only) {
-            ok = false;
+            missing_evidence = false;
+            stale_evidence = false;
             break;
           }
         }
@@ -872,43 +973,66 @@ Result<ContractDecision> evaluate(const EvaluationInputs& inputs) {
           if (std::find(domains.begin(), domains.end(), resolution.declared_domain.view()) ==
               domains.end()) {
             domains.push_back(resolution.declared_domain.view());
+          } else {
+            keep_first(repeated_component, i);
           }
+        } else if (stale_evidence) {
+          keep_first(stale_component, i);
         } else if (missing_evidence) {
-          any_unknown = true;
+          keep_first(unknown_component, i);
+          open_domains.push_back(resolution.declared_domain.view());
+        } else {
+          keep_first(failed_component, i);
         }
       }
 
       const std::uint64_t diversity = static_cast<std::uint64_t>(domains.size());
+      // Even with every missing declaration in hand the path cannot offer more
+      // failure domains than this.
+      for (const std::string_view& domain : open_domains) {
+        if (std::find(domains.begin(), domains.end(), domain) == domains.end()) {
+          domains.push_back(domain);
+        }
+      }
+      const std::uint64_t reachable = static_cast<std::uint64_t>(domains.size());
+      std::uint64_t floor_value = assessment.required_value;
+      if (degradation_permitted && floor_value > 1) {
+        std::uint64_t delta = 0;
+        if (!checked_mul<std::uint64_t>(assessment.required_value, relaxation_window_ppm, delta)) {
+          delta = 0;
+        }
+        floor_value -= std::min(delta / kPpm, assessment.required_value - 1);
+      }
+
       assessment.composed_value = diversity;
+      const std::size_t binding_component =
+          failed_component.value_or(repeated_component.value_or(0));
+      assessment.binding_resource = resolutions[binding_component].resource;
       if (diversity >= assessment.required_value) {
         assessment.status = ObligationStatus::Satisfied;
         assessment.headroom_ppm =
             compute_headroom(CompareDirection::AtLeast, assessment.required_value, diversity);
         assessment.detail = short_text(std::to_string(diversity) + " disjoint domains available");
-      } else if (any_unknown) {
+      } else if (stale_component.has_value()) {
+        assessment.status = ObligationStatus::Stale;
+        assessment.binding_resource = resolutions[*stale_component].resource;
+        assessment.detail =
+            "diversity cannot be concluded while the evidence of a required component is stale";
+      } else if (unknown_component.has_value() && (reachable >= floor_value || report_only)) {
         assessment.status = ObligationStatus::Unknown;
+        assessment.binding_resource = resolutions[*unknown_component].resource;
         assessment.detail =
             "diversity cannot be concluded while a required component offers no evidence";
       } else if (degradation_permitted) {
-        std::uint64_t delta = 0;
-        if (!checked_mul<std::uint64_t>(assessment.required_value, relaxation_window_ppm, delta)) {
-          delta = 0;
-        }
-        delta /= kPpm;
-        std::uint64_t floor_value = assessment.required_value - std::min(delta, assessment.required_value - 1);
-        if (floor_value < 1) {
-          floor_value = 1;
+        std::uint32_t applied_ppm = 0;
+        if (!relative_ppm(assessment.required_value, assessment.required_value - diversity,
+                          applied_ppm)) {
+          applied_ppm = static_cast<std::uint32_t>(kPpm);
         }
         if (diversity >= floor_value) {
           assessment.status = ObligationStatus::Degraded;
           assessment.effective_limit = floor_value;
-          const std::uint64_t reference =
-              assessment.required_value == 0 ? 1 : assessment.required_value;
-          std::uint32_t ppm = 0;
-          if (!relative_ppm(reference, reference - diversity, ppm)) {
-            ppm = static_cast<std::uint32_t>(kPpm);
-          }
-          assessment.relaxation_applied_ppm = std::min<std::uint32_t>(1000000u, ppm);
+          assessment.relaxation_applied_ppm = applied_ppm;
           assessment.detail = short_text(std::to_string(diversity) + " of " +
                                          std::to_string(assessment.required_value) +
                                          " disjoint domains, inside the permitted window");
@@ -916,12 +1040,13 @@ Result<ContractDecision> evaluate(const EvaluationInputs& inputs) {
           assessment.status = ObligationStatus::Degraded;
           assessment.relaxation_reported_only = true;
           assessment.effective_limit = diversity;
-          assessment.relaxation_applied_ppm = 1000000u;
+          assessment.relaxation_applied_ppm = applied_ppm;
           assessment.detail = short_text(std::to_string(diversity) + " of " +
                                          std::to_string(assessment.required_value) +
                                          " disjoint domains reported under a report-only policy");
         } else {
           assessment.status = ObligationStatus::Violated;
+          assessment.effective_limit = floor_value;
           assessment.detail = short_text(std::to_string(diversity) + " of " +
                                          std::to_string(assessment.required_value) +
                                          " disjoint domains, outside the permitted window");
@@ -932,6 +1057,7 @@ Result<ContractDecision> evaluate(const EvaluationInputs& inputs) {
                                        std::to_string(assessment.required_value) +
                                        " required disjoint domains");
       }
+      assessment.weakest_resource = assessment.binding_resource;
       if (diversity < assessment.required_value) {
         decision.unsatisfied_diversity_domains =
             static_cast<std::uint32_t>(assessment.required_value - diversity);
@@ -947,12 +1073,17 @@ Result<ContractDecision> evaluate(const EvaluationInputs& inputs) {
     std::size_t stale_index = 0;
     std::size_t unavailable_index = 0;
     std::size_t unknown_index = 0;
+    std::string stale_detail;
+    std::string unknown_detail;
     scratch.clear();
     for (std::size_t i = 0; i < resolutions.size(); ++i) {
       const Resolution& resolution = resolutions[i];
       if (resolution.status == ComponentStatus::Stale) {
+        if (!any_stale) {
+          stale_index = i;
+          stale_detail = resolution.reason;
+        }
         any_stale = true;
-        stale_index = i;
         scratch.push_back(RawValue{});
         continue;
       }
@@ -968,6 +1099,7 @@ Result<ContractDecision> evaluate(const EvaluationInputs& inputs) {
       if (resolution.status == ComponentStatus::Unknown) {
         if (!any_unknown) {
           unknown_index = i;
+          unknown_detail = resolution.reason;
         }
         any_unknown = true;
         scratch.push_back(RawValue{});
@@ -975,6 +1107,15 @@ Result<ContractDecision> evaluate(const EvaluationInputs& inputs) {
       }
       scratch.push_back(component_value(item, resolution, klass, policy, inputs.current_epoch,
                                         inputs.now_ms));
+      if (scratch.back().stale && !any_stale) {
+        any_stale = true;
+        stale_index = i;
+        stale_detail = scratch.back().detail;
+      } else if (!scratch.back().stale && !scratch.back().present && !any_unknown) {
+        any_unknown = true;
+        unknown_index = i;
+        unknown_detail = scratch.back().detail;
+      }
     }
 
     if (item.kind == ObligationKind::ResourceState) {
@@ -997,19 +1138,21 @@ Result<ContractDecision> evaluate(const EvaluationInputs& inputs) {
         assessment.status = ObligationStatus::Stale;
         assessment.binding_resource = resolutions[stale_index].resource;
         assessment.weakest_resource = assessment.binding_resource;
-        assessment.detail = short_text(resolutions[stale_index].reason);
+        assessment.detail = short_text(stale_detail);
       } else if (any_unavailable) {
         assessment.status = ObligationStatus::Unavailable;
         assessment.binding_resource = resolutions[unavailable_index].resource;
         assessment.weakest_resource = assessment.binding_resource;
         assessment.detail = short_text(resolutions[unavailable_index].reason);
-      } else if (any_unknown) {
+      } else if (any_unknown && (worst >= kStateAvailable || degradation_permitted)) {
         assessment.status = ObligationStatus::Unknown;
         assessment.binding_resource = resolutions[unknown_index].resource;
         assessment.weakest_resource = assessment.binding_resource;
-        assessment.detail = short_text(resolutions[unknown_index].reason);
+        assessment.detail = short_text(unknown_detail);
       } else {
-        assessment.composed_value = worst;
+        if (!any_unknown) {
+          assessment.composed_value = worst;
+        }
         if (worst >= kStateAvailable) {
           assessment.status = ObligationStatus::Satisfied;
           assessment.headroom_ppm = 1000000u;
@@ -1034,23 +1177,11 @@ Result<ContractDecision> evaluate(const EvaluationInputs& inputs) {
       continue;
     }
 
-    bool missing_attribute = false;
-    std::size_t missing_index = 0;
-    if (!any_stale && !any_unavailable && !any_unknown) {
-      for (std::size_t i = 0; i < scratch.size(); ++i) {
-        if (!scratch[i].present) {
-          missing_attribute = true;
-          missing_index = i;
-          break;
-        }
-      }
-    }
-
     if (any_stale) {
       assessment.status = ObligationStatus::Stale;
       assessment.binding_resource = resolutions[stale_index].resource;
       assessment.weakest_resource = assessment.binding_resource;
-      assessment.detail = short_text(resolutions[stale_index].reason);
+      assessment.detail = short_text(stale_detail);
       decision.obligations.push_back(std::move(assessment));
       continue;
     }
@@ -1063,20 +1194,18 @@ Result<ContractDecision> evaluate(const EvaluationInputs& inputs) {
       continue;
     }
     if (any_unknown) {
-      assessment.status = ObligationStatus::Unknown;
-      assessment.binding_resource = resolutions[unknown_index].resource;
-      assessment.weakest_resource = assessment.binding_resource;
-      assessment.detail = short_text(resolutions[unknown_index].reason);
-      decision.obligations.push_back(std::move(assessment));
-      continue;
-    }
-    if (missing_attribute) {
-      assessment.status = ObligationStatus::Unknown;
-      assessment.binding_resource = resolutions[missing_index].resource;
-      assessment.weakest_resource = assessment.binding_resource;
-      assessment.detail = short_text(scratch[missing_index].detail);
-      decision.obligations.push_back(std::move(assessment));
-      continue;
+      // Every composition only gets worse with each further component. A
+      // missing declaration therefore stands in at its best conceivable value:
+      // what is violated even then is violated for certain.
+      const std::uint64_t best = assessment.direction == CompareDirection::AtLeast
+                                     ? std::numeric_limits<std::uint64_t>::max()
+                                     : 0;
+      for (RawValue& value : scratch) {
+        if (!value.present) {
+          value.present = true;
+          value.value = best;
+        }
+      }
     }
 
     const Composition composition =
@@ -1088,6 +1217,8 @@ Result<ContractDecision> evaluate(const EvaluationInputs& inputs) {
       assessment.status = ObligationStatus::Unknown;
       assessment.detail = "aggregation overflow";
       decision.obligations.push_back(std::move(assessment));
+      // This finding decides the verdict, so it also gives the reason.
+      reason.clear();
       note("end-to-end aggregation overflowed the representable domain");
       merge(outcome, Outcome::Rejected);
       continue;
@@ -1100,7 +1231,18 @@ Result<ContractDecision> evaluate(const EvaluationInputs& inputs) {
     }
 
     const std::uint64_t composed = *composition.value;
-    assessment.composed_value = composed;
+    if (any_unknown && judge(item, composed, relaxation_window_ppm, report_only) !=
+                           ObligationStatus::Violated) {
+      assessment.status = ObligationStatus::Unknown;
+      assessment.binding_resource = resolutions[unknown_index].resource;
+      assessment.weakest_resource = assessment.binding_resource;
+      assessment.detail = short_text(unknown_detail);
+      decision.obligations.push_back(std::move(assessment));
+      continue;
+    }
+    if (!any_unknown) {
+      assessment.composed_value = composed;
+    }
     assessment.binding_resource = resolutions[composition.binding_index].resource;
     assessment.weakest_resource = resolutions[composition.weakest_index].resource;
 
@@ -1121,7 +1263,7 @@ Result<ContractDecision> evaluate(const EvaluationInputs& inputs) {
       decision.obligations.push_back(std::move(assessment));
       continue;
     }
-    if (!degradation_permitted || relaxation_window_ppm == 0) {
+    if (!degradation_permitted) {
       assessment.status = ObligationStatus::Violated;
       assessment.detail = "no degradation permission covers this obligation";
       decision.obligations.push_back(std::move(assessment));
@@ -1174,6 +1316,53 @@ Result<ContractDecision> evaluate(const EvaluationInputs& inputs) {
   //    outcome.
   // -------------------------------------------------------------------------
   for (const Resolution& resolution : resolutions) {
+    ComponentStatus status = resolution.status;
+    std::string status_reason = resolution.reason;
+    bool lacks_evidence = status == ComponentStatus::Unknown;
+    if (status == ComponentStatus::Satisfied || status == ComponentStatus::Degraded) {
+      // The enumerator order is the severity order; the first finding of the
+      // highest severity gives the reason.
+      const auto raise = [&status, &status_reason](ComponentStatus value, std::string text) {
+        if (static_cast<std::uint8_t>(value) > static_cast<std::uint8_t>(status)) {
+          status = value;
+          status_reason = std::move(text);
+        }
+      };
+      for (std::size_t i = 0; i < plan.size(); ++i) {
+        const ObligationPlan& item = plan[i];
+        const ObligationAssessment& assessment = decision.obligations[i];
+        if (item.kind == ObligationKind::DisjointPaths) {
+          continue;
+        }
+        const RawValue value = component_value(item, resolution, klass, policy,
+                                               inputs.current_epoch, inputs.now_ms);
+        if (value.stale) {
+          raise(ComponentStatus::Stale, value.detail);
+          continue;
+        }
+        if (!value.present) {
+          lacks_evidence = true;
+          raise(ComponentStatus::Unknown, value.detail);
+          continue;
+        }
+        ObligationStatus finding = judge(item, value.value, relaxation_window_ppm, report_only);
+        // A sum can fail although every summand is small enough on its own: the
+        // component that binds the obligation carries its status.
+        if (finding == ObligationStatus::Satisfied &&
+            assessment.binding_resource == resolution.resource) {
+          finding = assessment.status;
+        }
+        if (finding == ObligationStatus::Violated) {
+          raise(ComponentStatus::Violated, item.id.str() + " is violated");
+        } else if (finding == ObligationStatus::Degraded) {
+          raise(ComponentStatus::Degraded, item.id.str() + " is met only by relaxation");
+        }
+      }
+    }
+    if (lacks_evidence) {
+      ++decision.unknown_components;
+    }
+
     ResourceAssessment resource;
     resource.resource = resolution.resource;
     resource.diversity_domain = resolution.declared_domain;
@@ -1182,8 +1371,8 @@ Result<ContractDecision> evaluate(const EvaluationInputs& inputs) {
     resource.observed_capability_generation = resolution.observed_generation;
     resource.observed_incarnation = resolution.observed_incarnation;
     resource.self_declared_degraded = resolution.self_declared_degraded;
-    resource.status = resolution.status;
-    resource.reason = short_text(resolution.reason);
+    resource.status = status;
+    resource.reason = short_text(status_reason);
     decision.resources.push_back(std::move(resource));
   }
 
@@ -1220,12 +1409,6 @@ Result<ContractDecision> evaluate(const EvaluationInputs& inputs) {
       case ObligationStatus::Stale:
         merge(outcome, Outcome::Stale);
         break;
-    }
-  }
-
-  for (const Resolution& resolution : resolutions) {
-    if (resolution.status == ComponentStatus::Unknown) {
-      ++decision.unknown_components;
     }
   }
 
@@ -1281,6 +1464,9 @@ Result<ContractDecision> evaluate(const EvaluationInputs& inputs) {
       }
       break;
     case Outcome::Conflict:
+      decision.binding_obligation = conflict_obligation;
+      decision.binding_resource = conflict_resource;
+      break;
     case Outcome::Rejected:
       break;
   }
@@ -1295,28 +1481,8 @@ Result<ContractDecision> evaluate(const EvaluationInputs& inputs) {
   }
 
   // -------------------------------------------------------------------------
-  // 8. Authority vector: exactly which generations and digests justified the
-  //    verdict.
+  // 8. Authority vector, continued: the evidence that justified the verdict.
   // -------------------------------------------------------------------------
-  decision.authority.push_back(AuthorityEntry{AuthorityEntry::Dimension::Class, klass.id.str(),
-                                              klass.generation, klass.digest.hex(),
-                                              klass.published_epoch, klass.provenance.origin()});
-  decision.authority.push_back(AuthorityEntry{AuthorityEntry::Dimension::Subject, request.subject.str(),
-                                              request.subject_generation, std::string{},
-                                              inputs.current_epoch, request.provenance.origin()});
-  decision.authority.push_back(AuthorityEntry{AuthorityEntry::Dimension::Path, path.id.str(),
-                                              path.generation, path.digest.hex(), path.epoch,
-                                              path.provenance.origin()});
-  decision.authority.push_back(AuthorityEntry{AuthorityEntry::Dimension::Policy, policy.id.str(),
-                                              policy.generation, policy.digest.hex(),
-                                              policy.published_epoch, policy.provenance.origin()});
-  decision.authority.push_back(AuthorityEntry{AuthorityEntry::Dimension::Priority,
-                                              request.priority.str(), request.priority_generation,
-                                              std::string{}, inputs.current_epoch, std::string{}});
-  decision.authority.push_back(AuthorityEntry{AuthorityEntry::Dimension::FabricEpoch, "fabric",
-                                              Generation{inputs.current_epoch.value()},
-                                              std::string{}, inputs.current_epoch,
-                                              std::string("registry")});
   for (const Resolution& resolution : resolutions) {
     if (resolution.capability != nullptr) {
       decision.authority.push_back(

@@ -32,3 +32,16 @@ target_compile_definitions(test_multiprocess PRIVATE
   QOSFABRIC_PUBLISHER_PATH="$<TARGET_FILE:qosfabric_publisher>")
 add_dependencies(test_multiprocess qosfabric_cli qosfabric_publisher)
 add_test(NAME test_multiprocess COMMAND test_multiprocess)
+
+# One case for each documented promise that was once broken.
+foreach(part storage network engine registry)
+  add_executable(test_contract_${part} test_contract_${part}.cpp harness.cpp)
+  target_link_libraries(test_contract_${part} PRIVATE qosfabric::qosfabric)
+  target_include_directories(test_contract_${part} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+  qosfabric_apply_warnings(test_contract_${part})
+  target_compile_definitions(test_contract_${part} PRIVATE
+    QOSFABRIC_CLI_PATH="$<TARGET_FILE:qosfabric_cli>"
+    QOSFABRIC_PUBLISHER_PATH="$<TARGET_FILE:qosfabric_publisher>")
+  add_dependencies(test_contract_${part} qosfabric_cli qosfabric_publisher)
+  add_test(NAME test_contract_${part} COMMAND test_contract_${part})
+endforeach()

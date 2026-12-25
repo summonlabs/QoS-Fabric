@@ -157,7 +157,7 @@ Result<Frame> decode_frame_prefix(const std::vector<std::uint8_t>& bytes,
   if (version != kWireProtocolVersion) {
     return make_error(ErrorCode::VersionMismatch, "wire protocol version is not supported");
   }
-  if (raw_type > kMaxMessageType) {
+  if (raw_type == static_cast<std::uint8_t>(MessageType::Unknown) || raw_type > kMaxMessageType) {
     return make_error(ErrorCode::Malformed, "message type is not recognised");
   }
   if (body_length > length - kEnvelopeBytes) {
@@ -257,6 +257,9 @@ Result<HelloAckMessage> decode_hello_ack(const std::vector<std::uint8_t>& body) 
     return make_error(ErrorCode::Malformed, "hello acknowledgement is malformed");
   }
   value.status = static_cast<WireStatus>(status);
+  if (value.status == WireStatus::Ok && (value.epoch.is_zero() || value.lease.is_zero())) {
+    return make_error(ErrorCode::Malformed, "hello acknowledgement grants no lease");
+  }
   return value;
 }
 
@@ -289,6 +292,9 @@ Result<PublishAckMessage> decode_publish_ack(const std::vector<std::uint8_t>& bo
   std::copy(digest.begin(), digest.end(), digest_bytes.begin());
   value.digest = Digest256{digest_bytes};
   value.status = static_cast<WireStatus>(status);
+  if (value.status == WireStatus::Ok && value.generation.is_zero()) {
+    return make_error(ErrorCode::Malformed, "publish acknowledgement names no generation");
+  }
   return value;
 }
 

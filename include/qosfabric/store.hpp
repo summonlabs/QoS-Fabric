@@ -97,6 +97,10 @@ class StoreOptions {
   // is a hard error: the store refuses to open and reports the corruption
   // instead of silently discarding data.
   bool repair_truncate_corrupt_tail{false};
+  // An observational open only reads: it creates, repairs, cuts and removes
+  // nothing and accepts no appends, so a store may be inspected while its owner
+  // runs. When no owner holds the log, Close still records a clean shutdown.
+  bool observational{false};
 };
 
 class Store {
@@ -106,6 +110,9 @@ class Store {
   Store(const Store&) = delete;
   Store& operator=(const Store&) = delete;
 
+  // An open that is not observational owns the log until Close or destruction (or
+  // the end of the process): a second owner is refused with Conflict.
+  //
   // Records replayed from the durable log during Open, in commit order. An
   // unfinished intent never appears here.
   [[nodiscard]] const std::vector<LogRecord>& replayed() const noexcept { return replayed_; }
@@ -128,6 +135,8 @@ class Store {
   // --- Two-phase journalled mutation --------------------------------------
   // Stage writes and fsyncs the intent. The caller then applies the change in
   // memory, and only after that calls Commit, which fsyncs the commit frame.
+  // Commit and Abort refuse an attempt that is not in flight; a snapshot retires
+  // the intents still in flight together with the log.
   Result<AttemptId> Stage(RecordType type, const std::vector<std::uint8_t>& payload);
   Result<void> Commit(AttemptId attempt, const Digest256& applied_digest);
   Result<void> Abort(AttemptId attempt, std::string_view reason);
@@ -156,10 +165,15 @@ class Store {
   Result<void> load_manifest(const StoreOptions& options);
   Result<void> rebuild_manifest(const StoreOptions& options);
   Result<void> load_snapshot();
+  void retire_orphans();
   Result<void> replay_log(const StoreOptions& options);
   Result<void> write_manifest(const StoreOptions& options);
-  Result<void> reopen_wal();
+  Result<void> reopen_wal(int attempts = 100);
   Result<void> fsync_wal();
+  void drop_partial_frame(std::uint64_t start);
+  void record_clean_shutdown();
+  [[nodiscard]] bool has_identity() const;
+  [[nodiscard]] std::size_t find_staged(AttemptId attempt) const;
   Result<void> append_frame(RecordType type, std::uint8_t flags, AttemptId attempt,
                             const std::vector<std::uint8_t>& payload, Sequence& out_sequence);
   Result<void> close_locked();
@@ -174,7 +188,7 @@ class Store {
   FabricEpoch durable_epoch_{};
   std::uint64_t wal_bytes_{0};
   std::uint64_t snapshot_sequence_{0};
-  std::uint32_t staged_count_{0};
+  std::vector<AttemptId> staged_{};
   std::vector<LogRecord> replayed_{};
   std::vector<std::uint8_t> snapshot_bytes_{};
   RecoveryReport recovery_{};

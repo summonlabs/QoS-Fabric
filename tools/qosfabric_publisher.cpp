@@ -8,25 +8,22 @@
 // Restarting it increments its durable incarnation, which is what lets the
 // registry fence the previous process incarnation.
 
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
-#include <cstdlib>
-#include <cstring>
+#include <limits>
+#include <set>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include "qosfabric/net.hpp"
 #include "qosfabric/registry.hpp"
+#include "qosfabric/serialize.hpp"
 #include "qosfabric/wire.hpp"
 
-#ifdef _WIN32
-#include <process.h>
-#define QOSFABRIC_GETPID _getpid
-#else
-#include <unistd.h>
-#define QOSFABRIC_GETPID getpid
-#endif
+#include "arguments.hpp"
 
 namespace {
 
@@ -87,19 +84,31 @@ Result<std::uint64_t> read_incarnation(const std::string& path) {
   }
   auto bytes = read_file(path, 64);
   if (!bytes) {
-    if (bytes.error().code() == ErrorCode::NotFound) {
-      return std::uint64_t{0};
+    if (bytes.error().code() != ErrorCode::NotFound) {
+      return bytes.error();
     }
-    return bytes.error();
+    // A file that cannot be opened is only a first start when there is no file.
+    // Counting from one again would reuse incarnations.
+    const auto exists = path_exists(path);
+    if (!exists) {
+      return exists.error();
+    }
+    if (*exists) {
+      return make_error(ErrorCode::IoError, "boot file exists but cannot be read");
+    }
+    return std::uint64_t{0};
   }
   std::string text(bytes->begin(), bytes->end());
   while (!text.empty() && (text.back() == '\n' || text.back() == '\r' || text.back() == ' ')) {
     text.pop_back();
   }
-  if (text.empty() || text.find_first_not_of("0123456789") != std::string::npos) {
-    return make_error(ErrorCode::Corrupt, "boot file does not hold a decimal counter");
+  // The counter must still have a successor.
+  const auto value =
+      qosfabric_tools::parse_number(text, std::numeric_limits<std::uint64_t>::max() - 1);
+  if (!value) {
+    return make_error(ErrorCode::Corrupt, "boot file does not hold a decimal counter in range");
   }
-  return std::strtoull(text.c_str(), nullptr, 10);
+  return *value;
 }
 
 Result<void> write_incarnation(const std::string& path, std::uint64_t value) {
@@ -111,84 +120,184 @@ Result<void> write_incarnation(const std::string& path, std::uint64_t value) {
   return write_file_atomic(path, bytes);
 }
 
-bool parse_options(int argc, char** argv, Options& options) {
-  for (int i = 1; i < argc; ++i) {
-    const std::string flag = argv[i];
-    auto next = [&](std::string& out) {
-      if (i + 1 >= argc) {
-        return false;
-      }
-      out = argv[++i];
-      return true;
-    };
-    std::string value;
+bool parse_options(const std::vector<std::string>& arguments, Options& options) {
+  std::set<std::string> seen;
+  for (std::size_t i = 0; i < arguments.size(); ++i) {
+    const std::string& flag = arguments[i];
     if (flag == "--help" || flag == "-h") {
       usage();
       return false;
-    } else if (flag == "--quiet") {
+    }
+    if (!seen.insert(flag).second) {
+      std::fprintf(stderr, "repeated option: %s\n", flag.c_str());
+      return false;
+    }
+    if (flag == "--quiet") {
       options.quiet = true;
-    } else if (flag == "--host" && next(value)) {
-      options.host = value;
-    } else if (flag == "--port" && next(value)) {
-      options.port = static_cast<std::uint16_t>(std::strtoul(value.c_str(), nullptr, 10));
-    } else if (flag == "--publisher-id" && next(value)) {
-      options.publisher_id = value;
-    } else if (flag == "--boot-file" && next(value)) {
-      options.boot_file = value;
-    } else if (flag == "--ttl-ms" && next(value)) {
-      options.ttl_ms = static_cast<std::uint32_t>(std::strtoul(value.c_str(), nullptr, 10));
-    } else if (flag == "--resource" && next(value)) {
-      options.resource = value;
-    } else if (flag == "--domain" && next(value)) {
-      options.domain = value;
-    } else if (flag == "--state" && next(value)) {
-      options.state = value;
-    } else if (flag == "--rate" && next(value)) {
-      options.rate_bps = std::strtoull(value.c_str(), nullptr, 10);
-    } else if (flag == "--latency" && next(value)) {
-      options.latency_us = std::strtoull(value.c_str(), nullptr, 10);
-    } else if (flag == "--jitter" && next(value)) {
-      options.jitter_us = std::strtoull(value.c_str(), nullptr, 10);
-    } else if (flag == "--loss" && next(value)) {
-      options.loss_ppm = static_cast<std::uint32_t>(std::strtoul(value.c_str(), nullptr, 10));
-    } else if (flag == "--isolation" && next(value)) {
-      options.isolation = value;
-    } else if (flag == "--treatment" && next(value)) {
-      options.treatment = value;
-    } else if (flag == "--priority" && next(value)) {
-      options.priority_rank = static_cast<std::uint32_t>(std::strtoul(value.c_str(), nullptr, 10));
-    } else if (flag == "--predicates" && next(value)) {
-      std::string token;
-      for (const char c : value) {
-        if (c == ',') {
-          if (!token.empty()) {
-            options.predicates.push_back(token);
-          }
-          token.clear();
-        } else {
-          token.push_back(c);
-        }
-      }
-      if (!token.empty()) {
-        options.predicates.push_back(token);
-      }
-    } else if (flag == "--publishes" && next(value)) {
-      options.publishes = static_cast<std::uint32_t>(std::strtoul(value.c_str(), nullptr, 10));
-    } else if (flag == "--interval-ms" && next(value)) {
-      options.interval_ms = static_cast<std::uint32_t>(std::strtoul(value.c_str(), nullptr, 10));
-    } else if (flag == "--timeout-ms" && next(value)) {
-      options.timeout_ms = static_cast<std::uint32_t>(std::strtoul(value.c_str(), nullptr, 10));
-    } else {
+      continue;
+    }
+    std::string* text = nullptr;
+    std::uint64_t* wide = nullptr;
+    std::uint32_t* narrow = nullptr;
+    if (flag == "--host") {
+      text = &options.host;
+    } else if (flag == "--publisher-id") {
+      text = &options.publisher_id;
+    } else if (flag == "--boot-file") {
+      text = &options.boot_file;
+    } else if (flag == "--resource") {
+      text = &options.resource;
+    } else if (flag == "--domain") {
+      text = &options.domain;
+    } else if (flag == "--state") {
+      text = &options.state;
+    } else if (flag == "--isolation") {
+      text = &options.isolation;
+    } else if (flag == "--treatment") {
+      text = &options.treatment;
+    } else if (flag == "--rate") {
+      wide = &options.rate_bps;
+    } else if (flag == "--latency") {
+      wide = &options.latency_us;
+    } else if (flag == "--jitter") {
+      wide = &options.jitter_us;
+    } else if (flag == "--ttl-ms") {
+      narrow = &options.ttl_ms;
+    } else if (flag == "--loss") {
+      narrow = &options.loss_ppm;
+    } else if (flag == "--priority") {
+      narrow = &options.priority_rank;
+    } else if (flag == "--publishes") {
+      narrow = &options.publishes;
+    } else if (flag == "--interval-ms") {
+      narrow = &options.interval_ms;
+    } else if (flag == "--timeout-ms") {
+      narrow = &options.timeout_ms;
+    } else if (flag != "--port" && flag != "--predicates") {
       std::fprintf(stderr, "unrecognised argument: %s\n", flag.c_str());
       usage();
       return false;
+    }
+    if (i + 1 >= arguments.size() || arguments[i + 1].empty()) {
+      std::fprintf(stderr, "option %s requires a value\n", flag.c_str());
+      return false;
+    }
+    const std::string& value = arguments[++i];
+    if (text != nullptr) {
+      *text = value;
+      continue;
+    }
+    if (flag == "--predicates") {
+      std::string token;
+      for (const char c : value + ",") {
+        if (c != ',') {
+          token.push_back(c);
+        } else if (!token.empty()) {
+          options.predicates.push_back(token);
+          token.clear();
+        }
+      }
+      continue;
+    }
+    const std::uint64_t maximum =
+        flag == "--port" ? 65535u
+                         : (wide != nullptr ? std::numeric_limits<std::uint64_t>::max()
+                                            : std::numeric_limits<std::uint32_t>::max());
+    const auto number = qosfabric_tools::parse_number(value, maximum);
+    if (!number) {
+      std::fprintf(stderr, "option %s requires a number in range\n", flag.c_str());
+      return false;
+    }
+    if (wide != nullptr) {
+      *wide = *number;
+    } else if (narrow != nullptr) {
+      *narrow = static_cast<std::uint32_t>(*number);
+    } else {
+      options.port = static_cast<std::uint16_t>(*number);
     }
   }
   if (options.port == 0) {
     std::fputs("--port is required\n", stderr);
     return false;
   }
+  if (options.host != "127.0.0.1" && options.host != "localhost") {
+    std::fputs("--host accepts the loopback address 127.0.0.1 only\n", stderr);
+    return false;
+  }
   return true;
+}
+
+// The declaration the options describe. Everything but the lease is known
+// before the boot counter moves and before a lease is claimed, so a wrong
+// option can neither use up an incarnation nor fence the previous process.
+Result<ResourceCapability> describe_capability(const Options& options) {
+  ResourceCapability capability;
+  const auto publisher = parse_string_id<PublisherIdTag>(options.publisher_id);
+  if (!publisher) {
+    return make_error(ErrorCode::InvalidArgument, "invalid publisher id");
+  }
+  capability.publisher = *publisher;
+  capability.incarnation = PublisherIncarnation{1};
+  capability.resource = ResourceId{options.resource};
+  // The registry assigns the next generation: only it knows the retained
+  // ones, so a restarted publisher continues the sequence without guessing.
+  capability.generation = Generation{1};
+  if (!parse_capability_state(options.state, capability.state)) {
+    return make_error(ErrorCode::InvalidArgument, "invalid capability state");
+  }
+  if (!parse_isolation_level(options.isolation, capability.max_isolation)) {
+    return make_error(ErrorCode::InvalidArgument, "invalid isolation level");
+  }
+  if (!parse_treatment_mode(options.treatment, capability.max_treatment)) {
+    return make_error(ErrorCode::InvalidArgument, "invalid treatment mode");
+  }
+  capability.supported_rate_bps = options.rate_bps;
+  capability.latency_bound_us = options.latency_us;
+  capability.jitter_bound_us = options.jitter_us;
+  capability.loss_ppm = options.loss_ppm;
+  capability.max_priority_rank = options.priority_rank;
+  capability.max_burst_bytes = 65536;
+  capability.burst_window_us = 1000;
+  capability.mtu_bytes = 9000;
+  for (const std::string& key : options.predicates) {
+    const auto parsed = parse_string_id<CapabilityKeyTag>(key, limits::kMaxPredicateKeyLen);
+    if (!parsed) {
+      return make_error(ErrorCode::InvalidArgument, "invalid predicate key");
+    }
+    capability.predicates.push_back(*parsed);
+  }
+  capability.diversity_domain = DiversityDomain{options.domain};
+  const auto valid = validate(capability);
+  if (!valid) {
+    return valid.error();
+  }
+  return capability;
+}
+
+// Waits between two declarations. The server ends a connection that stays
+// silent beyond the idle limit, so a long pause is bridged with pings.
+Result<void> wait_between(const TcpSocket& socket, std::uint32_t interval_ms) {
+  constexpr std::uint32_t kSlice = static_cast<std::uint32_t>(limits::kMaxConnectionIdleMs / 2);
+  while (interval_ms > 0) {
+    const std::uint32_t slice = std::min(interval_ms, kSlice);
+    std::this_thread::sleep_for(std::chrono::milliseconds(slice));
+    interval_ms -= slice;
+    if (interval_ms > 0) {
+      const auto sent = socket.send_all(encode_frame(MessageType::Ping, {}));
+      if (!sent) {
+        return sent.error();
+      }
+      const auto raw = socket.recv_frame();
+      if (!raw) {
+        return raw.error();
+      }
+      const auto frame = decode_frame(*raw);
+      if (!frame || frame->type != MessageType::Pong) {
+        return make_error(ErrorCode::Malformed, "unexpected reply to ping");
+      }
+    }
+  }
+  return {};
 }
 
 void report(const Options& options, const char* line) {
@@ -198,11 +307,10 @@ void report(const Options& options, const char* line) {
   }
 }
 
-}  // namespace
-
-int main(int argc, char** argv) {
-  Options options;
-  if (!parse_options(argc, argv, options)) {
+int run(const Options& options) {
+  const auto described = describe_capability(options);
+  if (!described) {
+    std::fprintf(stderr, "%s\n", described.error().message().c_str());
     return 1;
   }
 
@@ -228,14 +336,8 @@ int main(int argc, char** argv) {
   }
   TcpSocket socket = std::move(*connected);
 
-  const auto publisher = parse_string_id<PublisherIdTag>(options.publisher_id);
-  if (!publisher) {
-    std::fprintf(stderr, "invalid publisher id\n");
-    return 1;
-  }
-
   HelloMessage hello;
-  hello.publisher = *publisher;
+  hello.publisher = described->publisher;
   hello.incarnation = PublisherIncarnation{incarnation};
   hello.boot = BootId::generate();
   hello.ttl_ms = options.ttl_ms;
@@ -278,52 +380,11 @@ int main(int argc, char** argv) {
   }
 
   for (std::uint32_t index = 0; index < options.publishes; ++index) {
-    ResourceCapability capability;
-    capability.resource = ResourceId{options.resource};
-    // Generation zero asks the registry to assign the next generation, which
-    // is the only safe way for a restarted publisher to continue the sequence
-    // without guessing what it published before the restart.
-    capability.generation = Generation{0};
+    ResourceCapability capability = *described;
     capability.epoch = ack->epoch;
-    capability.publisher = *publisher;
     capability.incarnation = PublisherIncarnation{incarnation};
     capability.published_at_ms = system_now_millis();
-    std::uint64_t ttl = options.ttl_ms;
-    capability.expires_at_ms = capability.published_at_ms + ttl;
-    if (!parse_capability_state(options.state, capability.state)) {
-      std::fputs("invalid capability state\n", stderr);
-      return 1;
-    }
-    capability.supported_rate_bps = options.rate_bps;
-    capability.latency_bound_us = options.latency_us;
-    capability.jitter_bound_us = options.jitter_us;
-    capability.loss_ppm = options.loss_ppm;
-    capability.max_isolation = IsolationLevel::QueueIsolated;
-    if (!parse_isolation_level(options.isolation, capability.max_isolation)) {
-      std::fputs("invalid isolation level\n", stderr);
-      return 1;
-    }
-    if (!parse_treatment_mode(options.treatment, capability.max_treatment)) {
-      std::fputs("invalid treatment mode\n", stderr);
-      return 1;
-    }
-    capability.max_priority_rank = options.priority_rank;
-    capability.max_burst_bytes = 65536;
-    capability.burst_window_us = 1000;
-    capability.mtu_bytes = 9000;
-    for (const std::string& key : options.predicates) {
-      const auto parsed = parse_string_id<CapabilityKeyTag>(key, limits::kMaxPredicateKeyLen);
-      if (!parsed) {
-        std::fputs("invalid predicate key\n", stderr);
-        return 1;
-      }
-      capability.predicates.push_back(*parsed);
-    }
-    capability.diversity_domain = DiversityDomain{options.domain};
-
-    // Generation is assigned by the registry: the placeholder is replaced
-    // server-side because only the registry knows the retained generations.
-    capability.generation = Generation{1};
+    capability.expires_at_ms = capability.published_at_ms + options.ttl_ms;
     ByteWriter encoded(limits::kMaxCanonicalRecordBytes);
     canonical_encode(capability, encoded);
     if (!encoded.ok()) {
@@ -372,7 +433,11 @@ int main(int argc, char** argv) {
       return 2;
     }
     if (options.interval_ms > 0 && index + 1 < options.publishes) {
-      std::this_thread::sleep_for(std::chrono::milliseconds(options.interval_ms));
+      const auto waited = wait_between(socket, options.interval_ms);
+      if (!waited) {
+        std::fprintf(stderr, "connection lost: %s\n", waited.error().message().c_str());
+        return 1;
+      }
     }
   }
 
@@ -380,4 +445,19 @@ int main(int argc, char** argv) {
   const std::vector<std::uint8_t> bye = encode_frame(MessageType::Bye, {});
   (void)socket.send_all(bye);
   return 0;
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+  const auto arguments = qosfabric_tools::utf8_arguments(argc, argv);
+  if (!arguments) {
+    std::fputs("the command line is not valid text\n", stderr);
+    return 1;
+  }
+  Options options;
+  if (!parse_options(*arguments, options)) {
+    return 1;
+  }
+  return qosfabric_tools::finish_output(run(options));
 }

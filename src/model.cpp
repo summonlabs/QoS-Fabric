@@ -105,21 +105,6 @@ void encode_epoch(ByteWriter& writer, FabricEpoch value) { writer.u64(value.valu
 
 FabricEpoch decode_epoch(ByteReader& reader) { return FabricEpoch{reader.u64()}; }
 
-void encode_digest(ByteWriter& writer, const Digest256& value) {
-  writer.raw(value.bytes().data(), Digest256::kBytes);
-}
-
-bool decode_digest(ByteReader& reader, Digest256& out) {
-  const std::string_view raw = reader.raw(Digest256::kBytes);
-  if (reader.failed()) {
-    return false;
-  }
-  std::array<std::uint8_t, Digest256::kBytes> bytes{};
-  std::copy(raw.begin(), raw.end(), bytes.begin());
-  out = Digest256{bytes};
-  return true;
-}
-
 void encode_provenance(ByteWriter& writer, const Provenance& value) {
   writer.str(value.origin(), limits::kMaxOriginLen);
   encode_epoch(writer, value.epoch());
@@ -182,6 +167,12 @@ Result<void> decode_predicates(ByteReader& reader, std::vector<CapabilityKey>& o
   return {};
 }
 
+// Undefined enumerators can only come from a cast; they have no canonical form.
+template <class Enum>
+bool is_defined(Enum value, Enum last) noexcept {
+  return static_cast<std::uint8_t>(value) <= static_cast<std::uint8_t>(last);
+}
+
 bool has_duplicate_predicates(const std::vector<CapabilityKey>& keys) {
   std::vector<std::string_view> views;
   views.reserve(keys.size());
@@ -190,11 +181,6 @@ bool has_duplicate_predicates(const std::vector<CapabilityKey>& keys) {
   }
   std::sort(views.begin(), views.end());
   return std::adjacent_find(views.begin(), views.end()) != views.end();
-}
-
-std::string bounded_label(std::string_view label) {
-  std::string out(label.substr(0, std::min(label.size(), limits::kMaxLabelLen)));
-  return out;
 }
 
 }  // namespace
@@ -474,6 +460,11 @@ Result<void> validate(const QoSClass& value) {
   if (value.min_disjoint_paths == 0 || value.min_disjoint_paths > limits::kMaxDisjointPaths) {
     return make_error(ErrorCode::InvalidArgument, "min_disjoint_paths outside [1, 64]");
   }
+  if (!is_defined(value.isolation, IsolationLevel::ResourceIsolated) ||
+      !is_defined(value.treatment, TreatmentMode::StrictPriorityLowLatency) ||
+      !is_defined(value.violation_policy, ViolationPolicy::ReportOnly)) {
+    return make_error(ErrorCode::InvalidArgument, "class carries an undefined enum value");
+  }
   if (value.required_predicates.size() > limits::kMaxRequiredPredicates) {
     return make_error(ErrorCode::TooLarge, "required predicate list exceeds budget");
   }
@@ -586,6 +577,9 @@ Result<void> validate(const Path& value) {
         !is_valid(component.diversity_domain, limits::kMaxIdentifierLen)) {
       return make_error(ErrorCode::InvalidArgument, "diversity domain rejected");
     }
+    if (!is_defined(component.role, PathRole::Protection)) {
+      return make_error(ErrorCode::InvalidArgument, "path component carries an undefined role");
+    }
     if (std::find(seen.begin(), seen.end(), component.resource.view()) != seen.end()) {
       return make_error(ErrorCode::Duplicate, "duplicate resource in path");
     }
@@ -642,6 +636,11 @@ Result<void> validate(const ResourceCapability& value) {
   }
   if (value.max_priority_rank > limits::kMaxPriorityRank) {
     return make_error(ErrorCode::TooLarge, "max_priority_rank beyond numeric domain");
+  }
+  if (!is_defined(value.state, CapabilityState::Available) ||
+      !is_defined(value.max_isolation, IsolationLevel::ResourceIsolated) ||
+      !is_defined(value.max_treatment, TreatmentMode::StrictPriorityLowLatency)) {
+    return make_error(ErrorCode::InvalidArgument, "capability carries an undefined enum value");
   }
   if (value.predicates.size() > limits::kMaxCapabilityPredicates) {
     return make_error(ErrorCode::TooLarge, "capability predicate list exceeds budget");
@@ -769,9 +768,17 @@ void canonical_encode(const Policy& value, ByteWriter& writer) {
   writer.u64(value.capability_max_age_ms);
   writer.u32(value.max_unknown_components);
   encode_predicates(writer, value.required_predicates, limits::kMaxRequiredPredicates);
-  writer.counted(value.denied_classes.size(), [&](ByteWriter& w) {
-    for (const QoSClassId& id : value.denied_classes) {
-      w.str(id.view(), limits::kMaxIdentifierLen);
+  // The denied classes are a set, so they are written in sorted order like the
+  // predicates: the order they were listed in is not part of the definition.
+  std::vector<std::string_view> denied;
+  denied.reserve(value.denied_classes.size());
+  for (const QoSClassId& id : value.denied_classes) {
+    denied.push_back(id.view());
+  }
+  std::sort(denied.begin(), denied.end());
+  writer.counted(denied.size(), [&](ByteWriter& w) {
+    for (const std::string_view& id : denied) {
+      w.str(id, limits::kMaxIdentifierLen);
     }
   });
   encode_epoch(writer, value.published_epoch);
@@ -1085,11 +1092,9 @@ Result<void> canonical_decode(ByteReader& reader, ResourceCapability& out) {
   if (!predicates) {
     return predicates.error();
   }
-  auto domain = decode_identifier(reader, limits::kMaxIdentifierLen);
-  if (!domain) {
-    return domain.error();
-  }
-  value.diversity_domain = DiversityDomain{std::move(domain).value()};
+  // An unavailable resource may leave its domain empty; validate() below decides
+  // whether the text is acceptable for the declared state.
+  value.diversity_domain = DiversityDomain{reader.str(limits::kMaxIdentifierLen)};
   if (!decode_provenance(reader, value.provenance)) {
     return make_error(ErrorCode::Malformed, "capability provenance malformed");
   }
@@ -1205,7 +1210,8 @@ Digest256 digest_of_encoding(const std::vector<std::uint8_t>& bytes) {
 // timestamps and provenance describe when and by whom a definition was
 // asserted, so re-asserting byte-identical content in a later epoch yields
 // the same digest -- which is exactly what makes equivocation detectable and
-// idempotent re-publication harmless.
+// idempotent re-publication harmless. The publisher incarnation belongs to the
+// assertion as well: it is new after every restart of the publisher.
 
 Digest256 compute_digest(const QoSClass& value) {
   QoSClass normalized = value;
@@ -1241,6 +1247,7 @@ Digest256 compute_digest(const ResourceCapability& value) {
   ResourceCapability normalized = value;
   normalized.digest = Digest256{};
   normalized.epoch = FabricEpoch{};
+  normalized.incarnation = PublisherIncarnation{};
   normalized.published_at_ms = 0;
   normalized.expires_at_ms = 0;
   normalized.provenance = Provenance{};
@@ -1253,6 +1260,7 @@ Digest256 compute_digest(const Reservation& value) {
   Reservation normalized = value;
   normalized.digest = Digest256{};
   normalized.epoch = FabricEpoch{};
+  normalized.incarnation = PublisherIncarnation{};
   normalized.expires_at_ms = 0;
   normalized.provenance = Provenance{};
   ByteWriter writer;

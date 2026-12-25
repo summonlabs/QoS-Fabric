@@ -10,6 +10,7 @@
 
 #include <atomic>
 #include <filesystem>
+#include <random>
 #include <string>
 #include <system_error>
 
@@ -23,7 +24,10 @@ class TempDir {
     std::error_code ec;
     const std::filesystem::path base = std::filesystem::temp_directory_path(ec);
     const std::filesystem::path root = ec ? std::filesystem::path(".") : base;
-    path_ = (root / (std::string("qosfabric-test-") + label + "-" + std::to_string(ordinal)))
+    // Different in every process, so that suites running side by side share nothing.
+    static const std::string process = std::to_string(std::random_device{}());
+    path_ = (root / (std::string("qosfabric-test-") + label + "-" + process + "-" +
+                     std::to_string(ordinal)))
                 .string();
     std::filesystem::remove_all(std::filesystem::path(path_), ec);
     // The directory exists from construction: suites use it for scratch files

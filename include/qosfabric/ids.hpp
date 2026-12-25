@@ -23,6 +23,20 @@
 
 namespace qosfabric {
 
+// What an authority entry speaks about; used as AuthorityEntry::Dimension. It is
+// declared before the types whose names it repeats.
+enum class AuthorityDimension : std::uint8_t {
+  Class = 0,
+  Subject = 1,
+  Path = 2,
+  Policy = 3,
+  Priority = 4,
+  Capability = 5,
+  Reservation = 6,
+  FabricEpoch = 7,
+  Count = 8,
+};
+
 // ---------------------------------------------------------------------------
 // Numeric strong identity
 // ---------------------------------------------------------------------------

@@ -32,9 +32,17 @@ void record_failure(const char* file, int line, const std::string& message) {
 
 int run_all(int argc, char** argv) {
   const char* filter = (argc > 1) ? argv[1] : nullptr;
+  // The full name of a test runs that test alone, also when others contain it.
+  bool exact = false;
+  for (const TestCase& test : registry()) {
+    exact = exact || (filter != nullptr && std::strcmp(test.name, filter) == 0);
+  }
   int executed = 0;
   for (const TestCase& test : registry()) {
     if (filter != nullptr && std::strstr(test.name, filter) == nullptr) {
+      continue;
+    }
+    if (exact && std::strcmp(test.name, filter) != 0) {
       continue;
     }
     const int before = failure_count();

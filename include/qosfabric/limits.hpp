@@ -27,7 +27,9 @@ inline constexpr std::size_t kMaxPredicateKeyLen = 64;
 inline constexpr std::size_t kMaxPathComponents = 256;
 inline constexpr std::size_t kMaxRequiredPredicates = 64;
 inline constexpr std::size_t kMaxCapabilityPredicates = 64;
-inline constexpr std::size_t kMaxObligations = 128;
+// One obligation per kind plus every predicate a class and a policy may each
+// demand, so that a valid pair never loses an obligation.
+inline constexpr std::size_t kMaxObligations = 16 + 2 * kMaxRequiredPredicates;
 inline constexpr std::size_t kMaxDegradations = 64;
 // The authority vector carries one entry per referenced authority dimension
 // plus one per resolved capability and reservation, so its budget is derived

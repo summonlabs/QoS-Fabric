@@ -107,17 +107,7 @@ enum class ComponentStatus : std::uint8_t {
 // ---------------------------------------------------------------------------
 class AuthorityEntry {
  public:
-  enum class Dimension : std::uint8_t {
-    Class = 0,
-    Subject = 1,
-    Path = 2,
-    Policy = 3,
-    Priority = 4,
-    Capability = 5,
-    Reservation = 6,
-    FabricEpoch = 7,
-    Count = 8,
-  };
+  using Dimension = AuthorityDimension;
 
   Dimension dimension{Dimension::Class};
   std::string id{};

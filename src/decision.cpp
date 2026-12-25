@@ -62,12 +62,23 @@ class BoundedText {
     }
     if (out_.size() + text.size() + 1 > budget_) {
       clipped_ = true;
-      out_ += "\n[explanation truncated at ";
-      out_ += std::to_string(budget_);
-      out_ += " bytes]\n";
+      const std::string mark =
+          "[explanation truncated at " + std::to_string(budget_) + " bytes]\n";
+      // The mark counts against the budget too: whole lines make room for it.
+      while (!out_.empty() && out_.size() + mark.size() > budget_) {
+        const std::size_t previous =
+            out_.size() < 2 ? std::string::npos : out_.rfind('\n', out_.size() - 2);
+        out_.resize(previous == std::string::npos ? 0 : previous + 1);
+      }
+      out_ += mark.substr(0, budget_ - out_.size());
       return;
     }
-    out_ += text;
+    // Origins and the identifiers of a rejected request are free text. A control
+    // character in them must not start a line of its own.
+    for (const char c : text) {
+      const auto byte = static_cast<unsigned char>(c);
+      out_ += (byte < 0x20u || byte == 0x7Fu) ? '?' : c;
+    }
     out_ += '\n';
   }
 
@@ -85,9 +96,9 @@ std::string u64_text(std::uint64_t value) { return std::to_string(value); }
 std::string obligation_line(const ObligationAssessment& assessment, bool include_timings) {
   std::string line = "  ";
   line += assessment.id.view();
-  while (line.size() < 24) {
+  do {
     line += ' ';
-  }
+  } while (line.size() < 24);
   line += (assessment.direction == CompareDirection::AtLeast) ? "req>=" : "req<=";
   line += u64_text(assessment.required_value);
   line += " composed=";
@@ -519,7 +530,7 @@ Result<void> canonical_decode(ByteReader& reader, ContractDecision& out) {
     item.epoch = FabricEpoch{reader.u64()};
     item.source = reader.str(limits::kMaxOriginLen);
     if (reader.failed() ||
-        dimension > static_cast<std::uint8_t>(AuthorityEntry::Dimension::Count)) {
+        dimension >= static_cast<std::uint8_t>(AuthorityEntry::Dimension::Count)) {
       return make_error(ErrorCode::Malformed, "decision authority entry is malformed");
     }
     item.dimension = static_cast<AuthorityEntry::Dimension>(dimension);

@@ -169,6 +169,11 @@ class Registry {
   [[nodiscard]] std::optional<PublisherLease> find_lease(const PublisherId& publisher) const;
   Result<FabricEpoch> advance_epoch_locked(std::string_view reason);
   Result<void> compact_locked();
+  // Refuses every change of a closed or an observational registry.
+  [[nodiscard]] Result<void> check_writable() const;
+  [[nodiscard]] bool log_has_room(std::uint64_t bytes) const;
+  // Makes room in the write-ahead log, by compaction when it is necessary.
+  Result<void> make_log_room(std::uint64_t bytes);
 
   Result<void> open_impl(const RegistryOptions& options);
   Result<void> load_snapshot_state();
@@ -181,8 +186,11 @@ class Registry {
   Result<PublicationResult> publish_entity(Table& table, RecordType type, T value,
                                            std::size_t max_identifiers);
   void prune();
-  void prune_decisions();
-  Result<ContractDecision> rejection(const ContractRequest& request, std::string reason) const;
+  void drop_oldest_decisions(std::size_t retained);
+  void retain_newest_decision(const std::string& key);
+  void remember_conflict(ConflictMarker marker);
+  Result<ContractDecision> rejection(const ContractRequest& request, std::string reason,
+                                     Outcome outcome) const;
   Result<ContractDecision> evaluate_internal(const ContractRequest& request,
                                              const std::string& reject_reason);
 
@@ -197,19 +205,19 @@ class Registry {
   std::unordered_map<std::string, PublisherIncarnation> publisher_watermark_{};
   std::unordered_map<std::string, PublisherLease> leases_{};
   std::vector<ConflictMarker> conflicts_{};
-  std::vector<QoSContractId> decision_order_{};
+  // Keys of decisions_, oldest decision first.
+  std::vector<std::string> decision_order_{};
   std::unordered_map<std::string, ContractDecision> decisions_{};
 
   FabricEpoch durable_epoch_{};
   FabricEpoch current_epoch_{};
-  void tick() noexcept {
-    if (!clock_pinned_) {
-      now_ms_ = system_now_millis();
-    }
-  }
+  [[nodiscard]] std::uint64_t clock_now() const noexcept;
+  [[nodiscard]] bool lease_is_live(const PublisherLease& lease) const noexcept;
+  void tick();
 
   std::uint64_t now_ms_{0};
   bool clock_pinned_{false};
+  bool closed_{false};
 };
 
 }  // namespace qosfabric

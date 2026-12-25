@@ -75,6 +75,11 @@ target_include_directories(qosfabric
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
     $<INSTALL_INTERFACE:include>)
 
+# The library guards its state with mutexes; without this a program that uses the
+# static library does not link with every compiler.
+set(THREADS_PREFER_PTHREAD_FLAG ON)
+find_package(Threads REQUIRED)
+target_link_libraries(qosfabric PUBLIC Threads::Threads)
 if(WIN32)
   target_link_libraries(qosfabric PRIVATE ws2_32)
 endif()
